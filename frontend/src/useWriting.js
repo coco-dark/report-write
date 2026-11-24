@@ -1,8 +1,9 @@
 import { computed, reactive, ref, watch } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "./ui.js";
 
 import { authHeaders, readStream, request } from "./api";
 import { formatExtracts, lines, newTaskId, parseExtracts } from "./constants";
+import { claimStudyRun, releaseStudyRun, studyRunKey } from "./utils/studyRunGuard";
 
 function blankChapter(key, title) {
   return {
@@ -17,6 +18,61 @@ function blankChapter(key, title) {
   };
 }
 
+/** 写作前变动要素预检：没更新过就弹清单；确认沿用后盖章再继续。返回 false=用户选择去修改。 */
+export async function confirmVolatileBeforeWriting(taskIdValue, writingTaskId = "", onConfirmed = null) {
+  const tid = String(taskIdValue || "").trim();
+  if (!tid) return true;
+  const qs = new URLSearchParams();
+  const wid = String(writingTaskId || "").trim();
+  if (wid && wid !== tid) qs.set("writing_task_id", wid);
+  const query = qs.toString();
+  const suffix = query ? `?${query}` : "";
+  let data;
+  try {
+    data = await request(
+      `/api/writing/tasks/${encodeURIComponent(tid)}/elements/volatile-pending${suffix}`
+    );
+  } catch (error) {
+    ElMessage.error(error?.message || "变动要素预检失败，请稍后重试");
+    return false;
+  }
+  const pending = Array.isArray(data?.elements) ? data.elements : [];
+  if (!pending.length) return true;
+  const names = pending
+    .map((el) => `· ${String(el?.name || el?.id || "").trim()}`)
+    .join("\n");
+  try {
+    await ElMessageBox.confirm(
+      `以下变动要素自上次写作后没有更新，直接写会沿用旧数据：\n\n${names}\n\n确认沿用请点「确认沿用」；要改数据请点「去修改」。`,
+      "写作前确认变动要素",
+      {
+        confirmButtonText: "确认沿用并继续",
+        cancelButtonText: "去修改",
+        type: "warning",
+      }
+    );
+  } catch {
+    ElMessage.info("已停在写作前：请在要素里修改这些数据，或再次写作时确认沿用");
+    return false;
+  }
+  try {
+    await request(
+      `/api/writing/tasks/${encodeURIComponent(tid)}/elements/volatile-confirm${suffix}`,
+      {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          element_ids: pending.map((el) => String(el?.id || "")).filter(Boolean),
+        }),
+      }
+    );
+  } catch (error) {
+    ElMessage.error(error?.message || "确认沿用失败，请稍后重试");
+    return false;
+  }
+  if (typeof onConfirmed === "function") onConfirmed(pending);
+  return true;
+}
 export function useWriting() {
   const taskId = ref(newTaskId());
   const bizType = ref("002");
@@ -59,6 +115,16 @@ export function useWriting() {
       total: 0,
       items: [],
     };
+  }
+
+  /** 确认沿用后同步本地要素：清掉旧签名，避免下次保存要素又把待确认状态带回去 */
+  function syncVolatileConfirmed(pending) {
+    const ids = new Set((pending || []).map((el) => String(el?.id || "")));
+    for (const el of currentTask.value?.element_nodes || []) {
+      if (!ids.has(String(el?.id || ""))) continue;
+      el.volatile_pending = false;
+      el.volatile_sig_at_run = "";
+    }
   }
 
   function resetRunProgress() {
@@ -217,7 +283,6 @@ export function useWriting() {
           sequence: chapter.sequence || "",
           describes: chapter.describes || "",
           extracts: formatExtracts(chapter.extracts),
-          generate: chapter.generate || "",
           keywords: (chapter.keywords || []).join("\n"),
         };
       }
@@ -268,7 +333,7 @@ export function useWriting() {
       item.status = event.status === "running" ? "checking" : item.status;
       if (event.status === "done") {
         item.checks = [...(item.checks || []), { action: payload.action, reason: payload.reason || "" }];
-        item.status = payload.action === "accept" ? "awaiting_confirm" : payload.action === "revise" ? "writing" : "needs_human";
+        item.status = payload.action === "accept" ? "awaiting_confirm" : ["revise", "search"].includes(payload.action) ? "writing" : "needs_human";
         if (item.status === "needs_human") item.human_note = payload.reason || "";
       }
     }
@@ -609,9 +674,7 @@ export function useWriting() {
       points: [],
       keywords: [],
       describes: "",
-      aux_prompt: "",
       material_files: [],
-      knowledge_folder_ids: [],
       element_ids: [],
       elements: [],
     });
@@ -640,7 +703,6 @@ export function useWriting() {
       name: partial.name || "新要素",
       kind: partial.kind === "rag_search" ? "file" : partial.kind || "file",
       value: "",
-      query: "",
       prompt: "",
       material_files: [],
       knowledge_folder_ids: [],
@@ -660,9 +722,22 @@ export function useWriting() {
     return saveElementNodes(elements).then(() => saveOutlineNodes(chapters));
   }
 
+  async function readStreamWithGate(response) {
+    let gate = null;
+    await readStream(response, (event) => {
+      if (event.type === "materials_expand_gate" || event.type === "volatile_elements_pending") {
+        gate = event;
+        return;
+      }
+      applyEvent(event);
+    });
+    return gate;
+  }
+
   function runChapter(chapterKey, includeChildren = false) {
     return guard(async () => {
       if (!currentTask.value?.outline_confirmed) throw new Error("请先确认目录结构");
+      if (!(await confirmVolatileBeforeWriting(taskId.value, "", syncVolatileConfirmed))) return;
       resetRunProgress();
       runProgress.value = {
         active: true,
@@ -685,8 +760,73 @@ export function useWriting() {
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ chapter_key: chapterKey, include_children: includeChildren }),
       });
-      await readStream(response, applyEvent);
-      ElMessage.success(includeChildren ? "已运行该节点及子链路" : "已运行该章节");
+      let gate = await readStreamWithGate(response);
+      if (gate?.type === "volatile_elements_pending") {
+        ElMessage.warning("变动要素未确认，已停止写作；请先修改数据或确认沿用");
+        return;
+      }
+      let stopped = false;
+      while (gate) {
+        const title = gate.title || gate.chapter;
+        try {
+          await ElMessageBox.confirm(
+            `「${title}」是资料展开占位章，需要先从资料提取目录。现在展开并继续写后面的章吗？`,
+            "展开占位章",
+            { confirmButtonText: "展开并继续" }
+          );
+        } catch {
+          stopped = true;
+          ElMessage.info("已停在占位章；展开后可继续运行剩余章节");
+          break;
+        }
+        const tid = encodeURIComponent(taskId.value.trim());
+        const jsonHeaders = authHeaders({ "Content-Type": "application/json" });
+        const proposed = await request(`/api/writing/tasks/${tid}/outline/materials-expand`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ placeholder_key: gate.chapter }),
+        });
+        const first = proposed?.pending || {};
+        if (first.stage === "content") {
+          const chapters = Array.isArray(first.chapters) ? first.chapters : [];
+          const preview = String(first.matched_content || "").trim();
+          await ElMessageBox.confirm(
+            chapters.length
+              ? `已从资料分批整理出 ${chapters.length} 章，确认后按占位号写入目录。`
+              : preview
+                ? `已匹配到资料内容（${preview.length} 字），确认后按占位号写入目录。`
+                : "确认从资料整理出的章节？",
+            "确认章节列表",
+            { confirmButtonText: "确认章节" }
+          );
+          await request(`/api/writing/tasks/${tid}/outline/materials-expand/content`, {
+            method: "POST",
+            headers: jsonHeaders,
+            body: JSON.stringify(chapters.length ? { chapters } : { matched_content: preview }),
+          });
+        }
+        const updated = await request(`/api/writing/tasks/${tid}/outline/materials-expand/confirm`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({}),
+        });
+        showTask(updated);
+        const generated = (updated.materials_expand_history || {})[gate.chapter] || [];
+        const rest = (gate.remaining || []).filter((key) => key !== gate.chapter);
+        const keys = [...generated, ...rest];
+        if (!keys.length) break;
+        const next = await fetch(`/api/writing/tasks/${tid}/chapters/run/stream`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ chapter_keys: keys }),
+        });
+        gate = await readStreamWithGate(next);
+        if (gate?.type === "volatile_elements_pending") {
+          ElMessage.warning("变动要素未确认，已停止写作；请先修改数据或确认沿用");
+          break;
+        }
+      }
+      if (!stopped) ElMessage.success(includeChildren ? "已运行该节点及子链路" : "已运行该章节");
     });
   }
 
@@ -766,46 +906,56 @@ export function useWriting() {
     return guard(async () => {
       const keys = chapterKeys?.length ? chapterKeys : currentTask.value?.study_chapter_keys || [];
       if (!keys.length) throw new Error("没有可分析的章节");
-      let response;
-      if (file) {
-        const body = new FormData();
-        body.append("chapter_keys", JSON.stringify(keys));
-        body.append("template", file);
-        response = await fetch(
-          `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/stream`,
-          { method: "POST", body }
-        );
-      } else if (useSample) {
-        response = await fetch(
-          `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/text/stream`,
-          {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ chapter_keys: keys, text: "", use_sample: true }),
-          }
-        );
-      } else if (String(text || "").trim()) {
-        response = await fetch(
-          `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/text/stream`,
-          {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ chapter_keys: keys, text }),
-          }
-        );
-      } else {
-        // 复用 extract 阶段已保存的资料
-        response = await fetch(
-          `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/text/stream`,
-          {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ chapter_keys: keys, text: "" }),
-          }
-        );
+      // 与页面兜底/向导卡共用同一把锁：蓝本页这条链路也要挡重复分析（P239）
+      const runKey = studyRunKey(taskId.value, keys);
+      if (!claimStudyRun(runKey)) {
+        ElMessage.info("同一批章节正在分析中，已跳过重复请求");
+        return currentTask.value;
       }
-      await readStream(response, applyEvent);
-      ElMessage.success("写作要点分析完成，请确认");
+      try {
+        let response;
+        if (file) {
+          const body = new FormData();
+          body.append("chapter_keys", JSON.stringify(keys));
+          body.append("template", file);
+          response = await fetch(
+            `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/stream`,
+            { method: "POST", body }
+          );
+        } else if (useSample) {
+          response = await fetch(
+            `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/text/stream`,
+            {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ chapter_keys: keys, text: "", use_sample: true, force: true }),
+            }
+          );
+        } else if (String(text || "").trim()) {
+          response = await fetch(
+            `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/text/stream`,
+            {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ chapter_keys: keys, text, force: true }),
+            }
+          );
+        } else {
+          // 复用 extract 阶段已保存的资料
+          response = await fetch(
+            `/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study/points/text/stream`,
+            {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ chapter_keys: keys, text: "", force: true }),
+            }
+          );
+        }
+        await readStream(response, applyEvent);
+        ElMessage.success("写作要点分析完成，请确认");
+      } finally {
+        releaseStudyRun(runKey);
+      }
     });
   }
 
@@ -895,7 +1045,6 @@ export function useWriting() {
       if (!task?.brief) throw new Error("请先分析模版");
       const chapters = (task.brief?.chapters || []).map((chapter) => {
         const saved = chapterDrafts[chapter.key] || {};
-        const generate = saved.generate ?? chapter.generate ?? "";
         const keywordText = saved.keywords ?? (chapter.keywords || []).join("\n");
         return {
           key: chapter.key,
@@ -903,9 +1052,8 @@ export function useWriting() {
           sequence: saved.sequence ?? chapter.sequence ?? "",
           describes: saved.describes ?? chapter.describes ?? "",
           extracts: parseExtracts(saved.extracts ?? formatExtracts(chapter.extracts)),
-          generate,
           keywords: lines(keywordText),
-          points: lines(generate),
+          points: lines((chapter.points || []).join("\n")),
         };
       });
       const updated = await request(`/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/study`, {
@@ -926,6 +1074,7 @@ export function useWriting() {
   function writeReport() {
     return guard(async () => {
       if (!currentTask.value?.brief_confirmed) throw new Error("请先确认分析结果");
+      if (!(await confirmVolatileBeforeWriting(taskId.value, "", syncVolatileConfirmed))) return;
       const uploads = materialFiles.value.filter((file) => file && file.name);
       if (uploads.length) {
         const body = new FormData();
@@ -944,7 +1093,10 @@ export function useWriting() {
       const response = await fetch(`/api/writing/tasks/${encodeURIComponent(taskId.value.trim())}/write/stream`, {
         method: "POST",
       });
-      await readStream(response, applyEvent);
+      const gate = await readStreamWithGate(response);
+      if (gate?.type === "volatile_elements_pending") {
+        ElMessage.warning("变动要素未确认，已停止写作；请先修改数据或确认沿用");
+      }
     });
   }
 
@@ -1010,7 +1162,7 @@ export function useWriting() {
 
   function draftOf(key) {
     if (!chapterDrafts[key]) {
-      chapterDrafts[key] = { sequence: "", describes: "", extracts: "", generate: "", keywords: "" };
+      chapterDrafts[key] = { sequence: "", describes: "", extracts: "", keywords: "" };
     }
     return chapterDrafts[key];
   }

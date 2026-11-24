@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from report_writing.agents.supervisor import run_supervisor
 from report_writing.services.corpus import load_task_corpus, load_template, normalize_biz_type, open_corpus
-from report_writing.infra.llm import live_model
+from report_writing.infra.llm import or_live_model
 from report_writing.infra.postgres import attach_materials
 from report_writing.domain.models import (
     ChapterState,
@@ -15,9 +16,12 @@ from report_writing.domain.models import (
     CheckAction,
     HumanDecision,
     ParagraphComment,
+    StepEvent,
     WritingTask,
 )
 from report_writing.services.store import BriefCache, TaskStore
+
+_log = logging.getLogger("uvicorn.error")
 
 
 def run_task(
@@ -28,18 +32,44 @@ def run_task(
     biz_type: str,
     force_study: bool = False,
     on_event=None,
+    model=None,
 ) -> WritingTask:
     template = load_template(template_path)
     material_type = normalize_biz_type(biz_type)
-    managed = run_supervisor(
-        phase="full",
+    cache = BriefCache(cache_dir)
+    corpus = attach_materials(dataset_dir, open_corpus(dataset_dir, material_type))
+    writer = or_live_model(model)
+    studied = run_supervisor(
+        phase="study",
         template=template,
-        corpus=attach_materials(dataset_dir, open_corpus(dataset_dir, material_type)),
-        cache=BriefCache(cache_dir),
-        model=live_model(),
+        corpus=corpus,
+        cache=cache,
+        model=writer,
         force_study=force_study,
         on_event=on_event,
+        task_id=task_dir.name,
     )
+    # 章节要等学习结果出来才知道，因此先学后写、逐章隔离会话：
+    # 整批跑时每章写作回执（含全文段落）都留在同一条 messages 里，
+    # 越往后的章看到的无关历史越长，多章连跑质量明显低于单章。
+    chapters = list(studied.chapters)
+    steps: list[StepEvent] = list(studied.steps)
+    if studied.brief is not None:
+        for focus in list(chapters):
+            managed = run_supervisor(
+                phase="write",
+                template=template,
+                corpus=corpus,
+                cache=cache,
+                model=writer,
+                brief=studied.brief,
+                chapters=chapters,
+                on_event=on_event,
+                task_id=task_dir.name,
+                focus_keys=[focus.key],
+            )
+            chapters = list(managed.chapters)
+            steps.extend(managed.steps)
     task = WritingTask(
         id=task_dir.name,
         template_id=template.id,
@@ -48,52 +78,78 @@ def run_task(
         template_path=str(template_path),
         dataset_dir=str(dataset_dir),
         biz_type=material_type,
-        brief=managed.brief,
-        brief_from_cache=managed.brief_from_cache,
-        study_runs=managed.study_runs,
-        chapters=managed.chapters,
-        steps=managed.steps,
+        brief=studied.brief,
+        brief_from_cache=studied.brief_from_cache,
+        study_runs=studied.study_runs,
+        chapters=chapters,
+        steps=steps,
     )
     task.refresh_status()
     TaskStore(task_dir).save(task)
     return task
 
 
-def update_points(task_dir: Path, cache_dir: Path, chapter_key: str, points: list[str], save_cache: bool = False) -> WritingTask:
+def rerun_chapter(
+    task_dir: Path,
+    template_path: Path,
+    dataset_dir: Path | None = None,
+    on_event=None,
+    model=None,
+) -> WritingTask:
     store = TaskStore(task_dir)
     task = store.load()
     if task.brief is None:
         raise RuntimeError("书写要求尚未生成")
-    task.brief.chapter(chapter_key).points = points
-    if save_cache:
-        BriefCache(cache_dir).save(task.brief)
-    task.refresh_status()
-    store.save(task)
-    return task
-
-
-def rerun_chapter(task_dir: Path, template_path: Path, dataset_dir: Path | None = None, on_event=None) -> WritingTask:
-    store = TaskStore(task_dir)
-    task = store.load()
-    if task.brief is None:
-        raise RuntimeError("书写要求尚未生成")
+    # 重跑等于重做：缺口轮次归零，否则上一轮用尽的章第一次检查就按「已用尽」定稿（P230）；
+    # 连续未命中计数同步归零，新资料可能是上一轮丢弃的词命中的（P235）
+    for item in task.chapters:
+        item.supplement_rounds = 0
+        # 重跑等于给资料一次新机会：上一轮「连续零新增」的结论不能带过来（P249）
+        item.facts_stall = 0
     template = load_template(template_path)
     corpus = load_task_corpus(dataset_dir or task.dataset_dir, task.biz_type or "002")
+    home = task_dir.parent.parent if task_dir.parent.name == "tasks" else task_dir.parent
+    project_folders = list(getattr(task, "project_folder_ids", None) or [])
+    pack_id = str(getattr(task, "materials_pack_id", "") or "").strip()
+
     managed = run_supervisor(
         phase="write",
         template=template,
         corpus=corpus,
         cache=BriefCache(task_dir / "unused-cache"),
-        model=live_model(),
+        model=or_live_model(model),
         brief=task.brief,
         chapters=task.chapters,
         on_event=on_event,
+        task_id=task.id,
     )
     task.chapters = managed.chapters
     task.steps = managed.steps
     task.refresh_status()
     store.save(task)
     return task
+
+
+def split_placeholder_keys(task, keys: list[str]) -> tuple[list[str], list[str]]:
+    """把资料展开占位章从待运行列表里挑出来：返回（可运行, 占位）。
+
+    占位章（`structure_only + materials_expand`）不是「目录节点」——它的正文要靠
+    展开资料得到同级多章。送进写作流水线只会被当成 `structure_only` 标成「跳过」，
+    还会把章节状态写成 `SKIPPED`，之后连对话里的展开闸门也不认它（P126）。
+    纯目录章（`structure_only` 且没有 `materials_expand`）不在此列：它本来就不运行，
+    但也不该走展开。
+    """
+    placeholders = {
+        str(getattr(node, "key", "") or "")
+        for node in ((task.outline.chapters if task.outline else None) or [])
+        if bool(getattr(node, "structure_only", False))
+        and bool(getattr(node, "materials_expand", False))
+    }
+    if not placeholders:
+        return list(keys), []
+    writable = [key for key in keys if key not in placeholders]
+    pending = [key for key in keys if key in placeholders]
+    return writable, pending
 
 
 def run_chapters(
@@ -105,13 +161,66 @@ def run_chapters(
     robot_id: str = "",
     on_event=None,
     search_only: bool = False,
+    model=None,
+    force_rerun: bool = False,
+) -> WritingTask:
+    """运行指定章节；父节点默认带子树。
+
+    结束后必须释放写作租约：租约按 pid 判定活跃，同一进程继续存活时，
+    残留的租约会让界面在写完后仍显示「写作中 / 锁定」直到 30 分钟过期。
+    """
+    from report_writing.services.writing_lease import clear_writing_lease
+
+    try:
+        return _run_chapters_impl(
+            task_dir,
+            chapter_key=chapter_key,
+            include_children=include_children,
+            chapter_keys=chapter_keys,
+            robot_id=robot_id,
+            on_event=on_event,
+            search_only=search_only,
+            model=model,
+            force_rerun=force_rerun,
+        )
+    finally:
+        clear_writing_lease(task_dir)
+
+
+def _run_chapters_impl(
+    task_dir: Path,
+    *,
+    chapter_key: str = "",
+    include_children: bool = False,
+    chapter_keys: list[str] | None = None,
+    robot_id: str = "",
+    on_event=None,
+    search_only: bool = False,
+    model=None,
+    force_rerun: bool = False,
 ) -> WritingTask:
     """运行指定章节；父节点默认带子树。"""
     from report_writing.domain.elements import chapter_subtree_keys, resolve_elements_for_chapter, sync_brief_from_outline
+    from report_writing.domain.write_materials import (
+        _live_model_or_none,
+        _model_invoke_or_none,
+        apply_content_basis,
+        filter_basis_by_model,
+    )
     from report_writing.services.robots import get_robot
 
     store = TaskStore(task_dir)
     task = store.load()
+    from report_writing.services.writing_lease import touch_writing_lease
+
+    touch_writing_lease(task_dir)
+    _raw_on_event = on_event
+
+    def on_event(event: dict) -> None:
+        touch_writing_lease(task_dir)
+        if _raw_on_event is not None:
+            _raw_on_event(event)
+
     home = task_dir.parent.parent if task_dir.parent.name == "tasks" else task_dir.parent
     robot = get_robot(home, robot_id) if (robot_id or "").strip() else None
     if task.outline is None or not task.outline_confirmed:
@@ -142,6 +251,44 @@ def run_chapters(
     if not keys:
         raise RuntimeError("没有可运行的章节")
 
+    # 占位章按目录顺序停在原位：先写它之前的章，遇到未展开的占位章就发闸门事件返回；
+    # 已展开过的占位壳直接跳过（生成章由前端续跑的 remaining 继续）。
+    from report_writing.controller.study_flow import sync_structure_only_chapter_status
+
+    sync_structure_only_chapter_status(task)
+    _, placeholders = split_placeholder_keys(task, keys)
+    placeholder_set = set(placeholders)
+    expanded = {
+        str(key): list(value or [])
+        for key, value in (getattr(task, "materials_expand_history", None) or {}).items()
+        if value
+    }
+    gate_key = next(
+        (key for key in keys if key in placeholder_set and not expanded.get(str(key))),
+        None,
+    )
+    if gate_key:
+        if on_event is None:
+            raise RuntimeError("所选章节包含未展开的资料占位章，请先展开后再写作")
+        at = keys.index(gate_key)
+        remaining = keys[at:]
+        keys = keys[:at]
+        titles = {item.key: item.title for item in (task.chapters or [])}
+        on_event(
+            {
+                "type": "materials_expand_gate",
+                "chapter": gate_key,
+                "title": titles.get(gate_key) or gate_key,
+                "remaining": remaining,
+            }
+        )
+        _log.info("[pipeline] 占位章 %s 未展开，停在原位等待确认", gate_key)
+        if not keys:
+            store.save(task)
+            return task
+    else:
+        keys = [key for key in keys if key not in placeholder_set]
+
     key_set = set(keys)
     selected = [item for item in task.chapters if item.key in key_set]
     if not selected:
@@ -152,20 +299,54 @@ def run_chapters(
     from report_writing.domain.models import ChapterStatus
 
     for chapter in selected:
-        if chapter.status == ChapterStatus.CONFIRMED:
+        if chapter.status == ChapterStatus.CONFIRMED and not force_rerun:
+            # 已确认章不重写草稿，但**证据必须按当前关联重建**：
+            # 用户可能刚取消了某个要素/要点的关联，旧 evidence 里还留着它，
+            # 沿用下去会让「已取消关联的资料」继续参与写作。
+            chapter.evidence = []
             continue
         chapter.draft = None
         chapter.evidence = []
+        # 草稿已清空，上一稿的缺陷随之作废：留着会把已失效的「第 N 段」地址
+        # 带进本轮提示词，模型只能照着不存在的段号改（P138）。
         chapter.checks = []
         chapter.revision_count = 0
+        # 缺口轮次跟着重写一起归零：不重置的话，上一轮用尽 3 次的章重写时
+        # 第一次检查就把缺口判成「已用尽」，实际一次检索都不会发生（P230）。
+        chapter.supplement_rounds = 0
+        chapter.facts_stall = 0
+        # 每次写作都从零读：已读片、事实与缺口是上一轮的中间态，留着会让本章
+        # 跳过归因、只补读少量片，通写质量因此低于单章重跑（P326）。
+        chapter.read_seg_ids = {}
+        chapter.facts = []
+        chapter.missing = []
+        chapter.facts_ready = False
+        chapter.fact_windows = 0
         chapter.official_text = ""
         chapter.human_note = ""
         chapter.status = ChapterStatus.PENDING if search_only else ChapterStatus.SEARCHING
+
+    # 变动要素：每次写作前都要确认数据已更新。写完后又没改过就拦下，
+    # 避免旧日期/编号/口径被再次写进正文；只检索或全是已定稿章时不拦。
+    write_keys = [item.key for item in selected if item.status != ChapterStatus.CONFIRMED]
+    if not search_only and write_keys:
+        from report_writing.domain.elements import VolatileElementsPending, pending_volatile_elements
+
+        pending_volatile = pending_volatile_elements(task)
+        if pending_volatile:
+            raise VolatileElementsPending(pending_volatile)
 
     # 检索优先走要素解析结果（文件 / 引用槽位）；本地 corpus 作可选补充
     corpus = load_task_corpus(task.dataset_dir, task.biz_type or "002")
     project_folders = list(getattr(task, "project_folder_ids", None) or [])
     pack_id = str(getattr(task, "materials_pack_id", "") or "").strip()
+    # 对话依据在开写前只让模型判一次：每章重复判同一批话术，
+    # 多章的额外调用完全重复，还可能在两次判定间给出不一致的结果。
+    basis_lines = list(getattr(task, "writing_content_basis", None) or []) or None
+    if basis_lines:
+        basis_lines = filter_basis_by_model(
+            basis_lines, invoke=_model_invoke_or_none(model or _live_model_or_none())
+        )
     for requirement in task.brief.chapters:
         if requirement.key in key_set:
             resolve_elements_for_chapter(
@@ -178,14 +359,16 @@ def run_chapters(
                 materials_pack_id=pack_id,
                 home=home,
                 task_id=task.id,
-                biz_type=normalize_biz_type(task.biz_type or "002"),
+                model=model,
             )
+            # 已在上方统一过滤，这里只挂载，不再逐章调模型
+            apply_content_basis(requirement, basis_lines)
 
     if search_only:
         from report_writing.agents.supervisor import execute_chapter_search
-        from report_writing.domain.models import StepEvent
 
-        model = live_model()
+        # 只检索：不在这里通读资料。写作阶段会重新检索并调用 collect_facts，
+        # 提前通读只是把同一批资料多读一遍。
         new_steps: list[StepEvent] = []
 
         def on_step(step: str, status: str, chapter: str = "", title: str = "", payload: dict | None = None) -> None:
@@ -202,37 +385,68 @@ def run_chapters(
                 on_event(event)
 
         for chapter in selected:
+            touch_writing_lease(task_dir, chapter=chapter.key)
             requirement = task.brief.chapter(chapter.key)
             execute_chapter_search(
                 chapter,
                 requirement,
-                corpus,
-                model,
-                robot,
                 on_step,
                 search_only=True,
+                chapters=task.chapters,
+                brief=task.brief,
             )
         task.steps = list(task.steps) + new_steps
         task.refresh_status()
+        try:
+            from report_writing.services.chapter_element_links import heal_outline_bindings_from_table
+
+            heal_outline_bindings_from_table(task, chapter_keys=keys)
+        except Exception:
+            pass
         store.save(task)
         return task
 
     template = load_template(Path(task.template_path))
-    managed = run_supervisor(
-        phase="write",
-        template=template,
-        corpus=corpus,
-        cache=BriefCache(task_dir / "unused-cache"),
-        model=live_model(),
-        brief=task.brief,
-        chapters=selected,
-        on_event=on_event,
-        robot=robot,
-    )
-    by_key = {item.key: item for item in managed.chapters}
+    # 一章一个总控会话：整批跑时每章的写作回执（含全文段落）都会留在同一条
+    # messages 里，越往后的章看到的无关历史越长，实测多章连跑质量明显低于单章。
+    # 会话隔离不丢跨章信息：chapters 仍传整批，prior_summary 照常能取到已写章节。
+    writer = or_live_model(model)
+    cache = BriefCache(task_dir / "unused-cache")
+    managed_chapters = list(selected)
+    steps: list[StepEvent] = []
+    for focus in list(selected):
+        touch_writing_lease(task_dir, chapter=focus.key)
+        managed = run_supervisor(
+            phase="write",
+            template=template,
+            corpus=corpus,
+            cache=cache,
+            model=writer,
+            brief=task.brief,
+            chapters=managed_chapters,
+            on_event=on_event,
+            robot=robot,
+                task_id=task.id,
+            focus_keys=[focus.key],
+        )
+        managed_chapters = list(managed.chapters)
+        steps.extend(managed.steps)
+        touch_writing_lease(task_dir)
+    by_key = {item.key: item for item in managed_chapters}
     task.chapters = [by_key.get(item.key, item) for item in task.chapters]
-    task.steps = list(task.steps) + list(managed.steps)
+    task.steps = list(task.steps) + steps
     task.refresh_status()
+    try:
+        from report_writing.services.chapter_element_links import heal_outline_bindings_from_table
+
+        heal_outline_bindings_from_table(task, chapter_keys=keys)
+    except Exception:
+        pass
+    if write_keys:
+        # 本轮已用这份数据写完：记下签名，下次没改就必须显式确认沿用
+        from report_writing.domain.elements import stamp_volatile_elements
+
+        stamp_volatile_elements(task)
     store.save(task)
     if any(c.status == ChapterStatus.CONFIRMED for c in (task.chapters or [])):
         try:
@@ -353,6 +567,7 @@ def confirm_chapter(
     decision: HumanDecision,
     text: str = "",
     comment: str = "",
+    model=None,
 ) -> WritingTask:
     store = TaskStore(task_dir)
     task = store.load()
@@ -386,7 +601,7 @@ def confirm_chapter(
             _return_comment(chapter, comment or "请按人工意见修改本章")
         )
         chapter.status = ChapterStatus.WRITING
-        _rewrite(task, chapter, template_path, dataset_dir)
+        _rewrite(task, chapter, template_path, dataset_dir, home=home, model=model)
     task.refresh_status()
     store.save(task)
     if decision in {HumanDecision.APPROVE, HumanDecision.EDIT}:
@@ -406,16 +621,32 @@ def export_confirmed(task: WritingTask) -> dict[str, Any]:
     return {"template_id": task.template_id, "template_version": task.template_version, "chapters": chapters}
 
 
-def _rewrite(task: WritingTask, chapter: ChapterState, template_path: Path, dataset_dir: Path) -> None:
+def _rewrite(
+    task: WritingTask,
+    chapter: ChapterState,
+    template_path: Path,
+    dataset_dir: Path,
+    *,
+    home: Path | None = None,
+    model=None,
+) -> None:
     template = load_template(template_path)
+    corpus = attach_materials(dataset_dir, open_corpus(dataset_dir, normalize_biz_type(task.biz_type)))
+    # 单章重写同样重置缺口轮次，重写后还能重新走满 3 轮缺口检索（P230）
+    chapter.supplement_rounds = 0
+    chapter.facts_stall = 0
+    project_folders = list(getattr(task, "project_folder_ids", None) or [])
+    pack_id = str(getattr(task, "materials_pack_id", "") or "").strip()
+
     managed = run_supervisor(
         phase="revise",
         template=template,
-        corpus=attach_materials(dataset_dir, open_corpus(dataset_dir, normalize_biz_type(task.biz_type))),
+        corpus=corpus,
         cache=BriefCache(Path(template_path).parent / ".unused"),
-        model=live_model(),
+        model=or_live_model(model),
         brief=task.brief,
         chapters=[chapter],
+        task_id=task.id,
     )
     index = next(position for position, item in enumerate(task.chapters) if item.key == chapter.key)
     task.chapters[index] = managed.chapters[0]
@@ -423,31 +654,43 @@ def _rewrite(task: WritingTask, chapter: ChapterState, template_path: Path, data
 
 
 def _return_comment(chapter: ChapterState, comment: str):
+    from report_writing.domain.draft_structure import visible_draft
     from report_writing.domain.models import CheckResult
 
+    visible = visible_draft(chapter.draft).paragraphs if chapter.draft else []
     comments = [
         ParagraphComment(index=paragraph.index, message=comment)
-        for paragraph in (chapter.draft.paragraphs if chapter.draft else [])
+        for paragraph in visible
     ]
     return CheckResult(action=CheckAction.REVISE, comments=comments, reason=comment)
 
 
-def _draft_text(chapter: ChapterState) -> str:
-    """合并章节草稿为完整 HTML 正文。"""
-    official = (getattr(chapter, "official_text", None) or "").strip()
-    if official:
-        return official
+def _paragraphs_html(chapter: ChapterState) -> str:
     if chapter.draft is None:
         return ""
     from report_writing.domain.content_blocks import ensure_html_fragment
+    from report_writing.domain.draft_structure import visible_draft
 
-    parts = [ensure_html_fragment(paragraph.text) for paragraph in chapter.draft.paragraphs if paragraph.text]
-    return "\n".join(parts)
+    # 划掉的正文不进导出/确认：原文仍留在草稿里，可恢复（P307）
+    parts = [
+        ensure_html_fragment(paragraph.text)
+        for paragraph in visible_draft(chapter.draft).paragraphs
+        if paragraph.text
+    ]
+    return "\n".join(parts).strip()
+
+
+def _draft_text(chapter: ChapterState) -> str:
+    """确认/导出：已保存正文优先；没有再拼本轮草稿。"""
+    official = (getattr(chapter, "official_text", None) or "").strip()
+    if official:
+        return official
+    return _paragraphs_html(chapter)
 
 
 def seal_written_chapter(chapter: ChapterState, *, note: str = "写完自动保存") -> bool:
-    """有正文则直接落库为已确认，不再进入待确认/待人工。"""
-    text = _draft_text(chapter).strip()
+    """有正文则直接落库为已确认。重写后以本轮草稿覆盖旧 official_text。"""
+    text = (_paragraphs_html(chapter) or _draft_text(chapter)).strip()
     if not text:
         return False
     chapter.official_text = text

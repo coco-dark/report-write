@@ -24,6 +24,7 @@
 | 蓝本库 | 上传 Word / PDF 样板，解析目录与写法，确认后可复用 |
 | 无蓝本路径 | 按用户描述自动生成章节目录，或从样本文件抽大纲 |
 | 要素与要点 | 章节写作要点可关联配置要素（键值、文件、资料槽、LLM、图片等）；开写前检查未关联项 |
+| 变动要素 | 日期、编号、金额口径等每次写作都要更新的固定数据可勾成「变动要素」并置顶；写完记签名，下次开写前没改会拦下，要求确认沿用或先去修改 |
 | 资料包 / 资料库 | 按槽位挂项目文件，检索时只使用当前任务相关资料 |
 | 个人要素库 | 确认后的要素可收入个人库，跨任务复用 |
 | 书写机器人 | 可配置写作风格、导出规则，按文档类型选用 |
@@ -51,7 +52,7 @@ FastAPI（report_writing.api）
                 ├── MySQL（蓝本 / 机器人 / 任务目录 / 会话刷库）
                 ├── Redis（会话热状态）
                 ├── 本地 data/（用户工作区、上传文件、task.json）
-                └── 外部 RAG / 文件服务（可选）
+                └── 外部文档解析服务（可选）
 ```
 
 ### 运行时分层
@@ -60,7 +61,7 @@ FastAPI（report_writing.api）
 |----|------|------|
 | 前端 | `frontend/` | 对话页、文档窗、蓝本 / 要素 / 资料库、机器人与排版 |
 | HTTP API | `backend/src/report_writing/api/` | FastAPI 路由；静态资源来自 `npm run build` |
-| 对话编排 | `backend/src/report_writing/chat/` | 意图识别、澄清、工具调用、SSE 进度、开写前要点检查 |
+| 对话编排 | `backend/src/report_writing/chat/` | 选择卡、ReAct 总控（`create_agent`）、SSE；无独立「意图」路由 |
 | 总控与专员 | `backend/src/report_writing/agents/` | LangChain `create_agent` 工具循环；无密钥时可用脚本模型离线走通 |
 | 领域模型 | `backend/src/report_writing/domain/` | `WritingTask`、大纲、`point_items`、要素节点 |
 | 存储 | `services/store.py` + `data/` | 任务 JSON 为写作真源；MySQL 存目录级对象 |
@@ -72,14 +73,14 @@ FastAPI（report_writing.api）
 - **前端**：Vue 3、Vite 7、Element Plus、Vue Flow（要素拓扑）
 - **模型**：阿里云百炼 OpenAI 兼容接口（主模型 / 总控模型 / 意图模型可分开配）
 - **数据**：MySQL 8、Redis；`REPORT_WRITING_DATABASE=file` 时可纯文件运行
-- **解析**：默认走 RAG `parse-full-text`；`REPORT_WRITING_PARSE=local` 时本地抽文本
+- **解析**：默认走 MinerU 精准解析（vlm）；`REPORT_WRITING_PARSE=local` 时本地抽文本
 
 ---
 
 ## 设计思路
 
 **1. 总控调度专员，而不是一条死流水线。**  
-总控只决定何时 `call_study` / `call_search` / `call_write` / `call_check`。检索、写正文、核对引用分别由专员完成，避免单次超长提示词，也方便按章重试。
+总控通过 LangChain `create_agent` 工具循环决定何时调用各 Tool；章级 `call_study` / `call_search` / `call_write` / `call_check` 由 supervisor 专员执行。架构说明见 `backend/src/report_writing/chat/AGENT_ARCHITECTURE.md`。
 
 **2. 蓝本是写法真源，任务是一次写作副本。**  
 样板学习结果（语气、排版、章节要点）确认后进蓝本库。开写时克隆为写作任务（`w*`），改要点、关联要素、出草稿都落在任务上，不直接改库里的蓝本。
@@ -96,6 +97,9 @@ FastAPI（report_writing.api）
 **6. 文件与库可降级。**  
 没有 MySQL 时用本地 JSON；没有模型密钥时用脚本模型把工具循环跑完，便于单测和演示。
 
+**7. 固定数据靠机制确认，不靠记忆。**  
+日期、编号这类每次写作都要人工更新的值，勾成「变动要素」后置顶显示。写完记录数据签名；下次开写前若数据没改，就拦下并要求「确认沿用」或「去修改」，避免旧数据被再次写进正文。
+
 ---
 
 ## 实现路径
@@ -104,34 +108,48 @@ FastAPI（report_writing.api）
 
 ```mermaid
 flowchart TD
-  A[用户：写一份××报告] --> B{有无可用蓝本}
-  B -->|有| C[匹配 / 选用蓝本]
-  B -->|无| D[模版向导 或 自动生成目录]
-  C --> E[确认目录与写作要点]
+  A["用户：写一份××报告"] --> B{"有没有可用蓝本"}
+  B -->|有| C["匹配 / 选用蓝本"]
+  B -->|无| D["模版向导 / 自动生成目录 / 从样本抽大纲"]
+  C --> E["确认目录与写作要点"]
   D --> E
-  E --> F[关联配置要素 / 资料包]
-  F --> G[开写前待补充检查]
-  G --> H[按章 Search]
-  H --> I[Write 仅用已采纳证据]
-  I --> J[Check 文字与引用]
-  J -->|revise| I
-  J -->|accept / 待确认| K[人工确认章节]
-  K --> L[导出 Word / PDF]
+  E --> F["配置要素：固定值 / 键值对 / 文件 / 资料槽 / 图片"]
+  F --> G["把日期、编号等勾成变动要素（列表置顶）"]
+  G --> H{"开写前检查"}
+  H -->|"还有要点没关联要素"| F
+  H -->|"变动要素写完没改"| I["弹确认清单"]
+  I -->|"确认沿用"| J["按章 Search"]
+  I -->|"去修改"| F
+  H -->|通过| J
+  J --> K["Write：只用已采纳证据 + 要点 + 要素"]
+  K --> L["Check：跑题 / 引用 / 要点覆盖"]
+  L -->|revise| K
+  L -->|accept| M["人工确认章节"]
+  M -->|退回重写| K
+  M -->|确认| N["正式正文"]
+  N -->|继续写下一章| H
+  N --> O["导出 Word / PDF"]
 ```
 
 1. **学习（Study）**  
    解析样板 HTML / 目录，抽出章节序号、标题、层级、要点与排版要求，写入 `writing_study`。用户可改要点后确认。
 
-2. **检索（Search）**  
+2. **配置要素**  
+   把写作要用的固定数据、键值对、文件、资料槽、LLM 生成项、图片挂到章节要点上。每次写作都要更新的值勾成「变动要素」，会在要素列表置顶并标记状态。
+
+3. **开写前检查**  
+   检查要点是否都已关联到任务里的真实要素；再检查变动要素自上次写作后是否改过。没改就列出清单，用户选「确认沿用」或「去修改」后才继续。
+
+4. **检索（Search）**  
    按章关键词在当前任务资料中检索，按相关、具体、来源、一致四项打分。默认采纳线 5/8，每章最多采纳 8 条证据。
 
-3. **写作（Write）**  
+5. **写作（Write）**  
    只根据已采纳证据 + 本章要点 + 已关联要素写一章。无证据时按要点写一般性表述，并保留待补占位。
 
-4. **检查（Check）**  
+6. **检查（Check）**  
    核对是否跑题、引用是否落在证据上、要点是否覆盖。`revise` 时自动再写再检（同章自动退回默认最多 2 次）。
 
-5. **确认与导出**  
+7. **确认与导出**  
    用户确认后该章成为正式正文。可导出已确认章节；渲染套用机器人 / 排版模版 / Word 样式。
 
 命令行也可脱离 UI 跑通同一条流水线：`report-writing run` → `confirm` → `export`。
@@ -145,7 +163,7 @@ flowchart TD
 - Python **3.11+**（推荐 3.12 / 3.13；3.14 可用但 PDF 依赖更苛刻）
 - Node.js **18+**（改前端或首次构建静态页）
 - Docker 或 Colima（本地 MySQL / Redis；可跳过）
-- 可选：阿里云百炼 API Key；RAG 文档解析服务
+- 可选：阿里云百炼 API Key；MinerU 文档解析服务
 
 PDF 导出依赖 WeasyPrint 的系统库（Pango / Cairo）。macOS 示例：
 
@@ -177,7 +195,7 @@ cp config/application.local.yml.example config/application.local.yml
 | 文件 | 填写内容 |
 |------|----------|
 | `config/bailian.local.yml` | 百炼 `api-key`；可选 `model-name` / `control-model-name` / `intent-model-name` |
-| `config/application.local.yml` | MySQL、`report_writing.redis.url`、`suiyue.rag.domain` |
+| `config/application.local.yml` | MySQL、`report_writing.redis.url` |
 
 无密钥时可设环境变量 `REPORT_WRITING_LLM=scripted` 走离线脚本模型。不连库时：
 
@@ -212,18 +230,18 @@ npm run build      # 输出到 backend/src/report_writing/static
 REPORT_WRITING_SKIP_DEPS=1 ./scripts/dev-serve.sh
 ```
 
-**前后端同时热更新**（Vite 代理 `/api` → 8090）：
+**前后端同时开发**（Vite 代理 `/api` → 8090；后端默认不热更新，需要时加 `REPORT_WRITING_RELOAD=1`）：
 
 ```bash
 ./scripts/dev-all.sh
 # 前端 http://127.0.0.1:5173/  后端 http://127.0.0.1:8090/
 ```
 
-**仅后端**：
+**仅后端**（默认 `--no-reload`）：
 
 ```bash
 export PYTHONPATH=backend/src
-.venv/bin/python -m report_writing serve --host 0.0.0.0 --port 8090 --reload
+.venv/bin/python -m report_writing serve --host 0.0.0.0 --port 8090 --no-reload
 ```
 
 首次启动会把 `data/` 里的机器人、蓝本、任务目录同步到 MySQL（若已配置）。也可手动：
@@ -285,7 +303,6 @@ export PYTHONPATH=backend/src
 | `REPORT_WRITING_DATABASE=file` | 不连 MySQL，目录对象走本地 JSON |
 | `REPORT_WRITING_DATABASE_URL` | 覆盖 JDBC |
 | `REPORT_WRITING_PARSE=local` | 不用 RAG，本地抽文本 |
-| `RAG_DOMAIN` | 覆盖 `suiyue.rag.domain` |
 | `REPORT_WRITING_REDIS_URL` | 会话 Redis，默认 `redis://127.0.0.1:6379/0` |
 | `REPORT_WRITING_RELOAD=1` | uvicorn 热更新 |
 | `REPORT_WRITING_HOME` | 数据根目录，默认 `data/` |
@@ -322,7 +339,7 @@ report-write/
 1. 浏览器打开服务地址，注册 / 登录后进入对话。
 2. 说「写一份××报告」，或从蓝本库选用已有样板。
 3. 在文档窗确认目录与写作要点，把待补项关联到要素或资料槽。
-4. 「保存并开始写作」后按章检索 → 起草 → 检查；在预览里确认章节。
+4. 「保存并开始写作」后按章检索 → 起草 → 检查；有变动要素且没改过时，先确认沿用或去改数据。在预览里确认章节。
 5. 全部确认后导出。若 PDF 失败，先装 Pango/Cairo，或只用 Word。
 
 运行时数据在 `data/users/<userId>/workspace/`，上传文件不要提交到 Git。
