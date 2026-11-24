@@ -20,7 +20,7 @@
         v-for="item in blueprints"
         :key="item.id"
         class="bp-card"
-        :class="{ disabled: item.enabled === false }"
+        :class="{ disabled: item.enabled === false, opening: openBusyId === item.id }"
       >
         <div class="bp-top" @click="enterBlueprint(item.id)">
           <strong>{{ item.title || item.id }}</strong>
@@ -42,15 +42,24 @@
           <span>{{ item.updated_at }}</span>
         </div>
         <div class="bp-actions" @click.stop>
+          <a-button
+ type="primary" size="small" :loading="openBusyId === item.id"
+ :disabled="Boolean(openBusyId) && openBusyId !== item.id"
+ @click="enterBlueprint(item.id)">
+            {{ openBusyId === item.id ? "打开中…" : "配置" }}
+          </a-button>
           <a-switch
  :checked="item.enabled !== false"
  inline-prompt
  checked-children="启用"
  inchecked-children="停用"
  :loading="statusBusyId === item.id"
+ :disabled="openBusyId === item.id"
  @change="(val) => toggleEnabled(item, val)"
           />
-          <a-button size="small" :loading="deleteBusyId === item.id" @click="removeBlueprint(item)" danger>
+          <a-button
+ size="small" :loading="deleteBusyId === item.id" :disabled="openBusyId === item.id"
+ @click="removeBlueprint(item)" danger>
             删除
           </a-button>
         </div>
@@ -162,7 +171,8 @@
           </div>
         </a-tab-pane>
 
-        <a-tab-pane :disabled="!hasOutline" tab="节点" key="nodes">
+        <a-tab-pane tab="节点" key="nodes">
+          <div v-if="hasOutline" class="nodes-pane">
           <a-radio-group v-model:value="nodeKind" size="small" class="node-kind">
             <a-radio-button value="chapter">章节节点</a-radio-button>
             <a-radio-button value="element">要素节点</a-radio-button>
@@ -217,6 +227,7 @@
  ref="chapterTreeRef"
  class="chapter-tree"
  :data="chapterTree"
+ :virtual="false"
  node-key="key"
  show-checkbox
  default-expand-all
@@ -246,6 +257,9 @@
  type="link">
                     正文
                   </a-button>
+                  <a-button size="small" @click.stop="editChapter(data.key)" type="link">
+                    编辑
+                  </a-button>
                   <a-tag v-if="(data.element_ids || []).length" size="small">
                     {{ data.element_ids.length }}
                   </a-tag>
@@ -274,7 +288,7 @@
             <a-button class="full" size="small" :disabled="busy" @click="outlineWorkspaceRef?.startNewElement?.()">新增要素</a-button>
             <p class="hint tiny">独立新建后，在拓扑图连线到章节。</p>
             <button
-              v-for="element in elementNodes"
+              v-for="element in sortedElementNodes"
               :key="element.id"
               type="button"
               class="node-row element"
@@ -282,9 +296,20 @@
             >
               <a-tag size="small" color="default">{{ elementKindLabel(element.kind) }}</a-tag>
               <span class="name">{{ element.name || "未命名要素" }}</span>
+              <a-tag v-if="element.volatile" size="small" :color="element.volatile_pending ? 'warning' : 'purple'">
+                {{ element.volatile_pending ? "变动·待更新" : "变动" }}
+              </a-tag>
             </button>
+            <a-button
+ v-for="element in sortedElementNodes.filter((item) => item.volatile_pending)"
+ :key="`confirm-${element.id}`" size="small" type="link"
+ @click="confirmVolatileElement(element)">
+              确认沿用「{{ element.name || "未命名要素" }}」
+            </a-button>
             <a-empty v-if="!elementNodes.length" description="暂无要素节点" :image-style="{ height: 48 }"  />
           </template>
+          </div>
+          <a-empty v-else description="生成目录后在这里编辑节点" :image-style="{ height: 56 }"  />
         </a-tab-pane>
       </a-tabs>
     </aside>
@@ -783,6 +808,7 @@ const editing = ref(false);
 const blueprints = ref([]);
 const listLoading = ref(false);
 const statusBusyId = ref("");
+const openBusyId = ref("");
 const deleteBusyId = ref("");
 const createDialog = ref(false);
 const createForm = ref({ title: "", category: "", tagsText: "", description: "" });
@@ -908,13 +934,20 @@ async function submitCreate() {
 }
 
 async function enterBlueprint(id) {
-  await openBlueprint(id);
-  editing.value = true;
-  railTab.value = "work";
-  templateList.value = [];
-  materialList.value = [];
-  checkedKeys.value = [];
-  clearOpenKeys();
+  // 打开要走接口拉整份目录：给按钮加 loading，并挡住重复点击
+  if (!id || openBusyId.value) return;
+  openBusyId.value = id;
+  try {
+    await openBlueprint(id);
+    editing.value = true;
+    railTab.value = "work";
+    templateList.value = [];
+    materialList.value = [];
+    checkedKeys.value = [];
+    clearOpenKeys();
+  } finally {
+    openBusyId.value = "";
+  }
 }
 
 async function toggleEnabled(item, enabled) {
@@ -971,6 +1004,11 @@ async function backToList() {
 const hasOutline = computed(() => Boolean(outline.value?.chapters?.length));
 const chapterNodes = computed(() => outline.value?.chapters || []);
 const elementNodes = computed(() => currentTask.value?.element_nodes || []);
+// 变动要素（每次写作前要确认/更新）置顶，避免被夹在长列表里漏改
+const sortedElementNodes = computed(() => {
+  const rows = [...(elementNodes.value || [])];
+  return rows.sort((a, b) => Number(Boolean(b?.volatile)) - Number(Boolean(a?.volatile)));
+});
 const materialNames = computed(() => []);
 
 function formatChars(n) {
@@ -1042,7 +1080,6 @@ watch(taskId, () => {
   templateList.value = [];
   materialList.value = [];
   checkedKeys.value = [];
-  railTab.value = "work";
   clearOpenKeys();
 });
 
@@ -1193,7 +1230,15 @@ function isPendingStudy(key) {
 function viewChapterResult(key) {
   const index = chapterNodes.value.findIndex((item) => item.key === key);
   if (index < 0) return;
-  openChapterTab.value = "result";
+  openChapterTab.value = "content";
+  selectChapterNode(index);
+}
+
+/** 树行「编辑」：不依赖是否已分析，直接打开本章配置弹窗 */
+function editChapter(key) {
+  const index = chapterNodes.value.findIndex((item) => item.key === key);
+  if (index < 0) return;
+  openChapterTab.value = "config";
   selectChapterNode(index);
 }
 
@@ -1637,8 +1682,26 @@ function buildChapterTree(chapters) {
   return roots;
 }
 
-function elementKindLabel(kind) {
-  return (
+async function confirmVolatileElement(element) {
+  const tid = String(taskId.value || "").trim();
+  const eid = String(element?.id || "").trim();
+  if (!tid || !eid) return;
+  try {
+    await request(`/api/writing/tasks/${encodeURIComponent(tid)}/elements/volatile-confirm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ element_ids: [eid] }),
+    });
+    element.volatile_pending = false;
+    // 与服务端一致：确认沿用会清空签名；本地不清，下次保存要素会把旧签名带回去
+    element.volatile_sig_at_run = "";
+    ElMessage.success(`已确认沿用「${element.name || eid}」`);
+  } catch (error) {
+    ElMessage.error(error?.message || "确认失败");
+  }
+}
+
+function elementKindLabel(kind) {  return (
     {
       fixed: "固定",
       file: "文件",
@@ -1673,6 +1736,11 @@ function elementKindLabel(kind) {
 .bp-card.disabled {
   opacity: 0.72;
   background: #f8fafc;
+}
+/* 打开蓝本要走接口，期间整卡置灰防重复点击 */
+.bp-card.opening {
+  opacity: 0.6;
+  pointer-events: none;
 }
 .bp-card:hover {
   border-color: #c9d4f5;
@@ -1719,12 +1787,15 @@ function elementKindLabel(kind) {
 .bp-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 8px;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px dashed var(--ay-line);
   cursor: default;
+}
+.bp-actions > :last-child {
+  margin-left: auto;
 }
 .bp-desc {
   margin: 8px 0 0;
@@ -1820,6 +1891,29 @@ function elementKindLabel(kind) {
 }
 .rail-tabs {
   padding: 0 10px 16px;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 让「节点」页签吃满左栏剩余高度，树在内部滚动而不是被固定高度截断 */
+.rail-tabs :deep(.ant-tabs-content-holder) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.rail-tabs :deep(.ant-tabs-content) {
+  height: 100%;
+}
+.rail-tabs :deep(.ant-tabs-tabpane) {
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+.nodes-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
 }
 .rail-block {
   display: flex;
@@ -1998,11 +2092,22 @@ function elementKindLabel(kind) {
 .chapter-tree {
   margin-top: 2px;
   background: transparent;
-  max-height: min(58vh, 640px);
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
   padding: 4px 2px;
   border: 1px solid #eef1f5;
   border-radius: 10px;
+}
+/* 深层章节 + 行尾操作按钮会超出 300px 栏宽：整棵树横向滚动，标题不省略 */
+.chapter-tree :deep(.ant-tree-list-holder) {
+  overflow: auto !important;
+}
+.chapter-tree :deep(.ant-tree-list-holder-inner) {
+  min-width: max-content;
+}
+.chapter-tree :deep(.ant-tree-node-content-wrapper) {
+  overflow: visible;
 }
 .study-progress-phase {
   margin: 0 0 6px;
@@ -2313,13 +2418,11 @@ function elementKindLabel(kind) {
   display: flex;
   gap: 6px;
   align-items: center;
-  width: 100%;
+  min-width: max-content;
   padding-right: 4px;
 }
 .tree-row .name {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 0 0 auto;
   white-space: nowrap;
   font-size: 12px;
 }

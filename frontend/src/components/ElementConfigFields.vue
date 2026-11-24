@@ -28,6 +28,32 @@
       <a-textarea v-model:value="model.purpose" :rows="2" placeholder="这个要素在写作里解决什么问题" />
     </a-form-item>
 
+    <a-form-item
+      v-if="showDocumentLinks && (linkSites?.length || chapterLinkOptions?.length)"
+      label="本文档引用"
+    >
+      <p class="field-hint">
+        同一要素可在多章、多条写作要点复用；下方为已挂位置。要点级请在各章「写作要点」行单独关联。
+      </p>
+      <div v-if="linkSites?.length" class="link-sites">
+        <a-tag v-for="(site, idx) in linkSites" :key="`${site.chapter_key}-${site.scope}-${idx}`" size="small">
+          {{ formatElementLinkSite(site) }}
+        </a-tag>
+      </div>
+      <p v-else class="field-hint muted-tip">尚未挂到任何章节</p>
+      <a-select
+        v-if="chapterLinkOptions?.length"
+        v-model:value="extraChapterKeys"
+        mode="multiple"
+        allow-clear
+        show-search
+        option-filter-prop="label"
+        style="width: 100%; margin-top: 8px"
+        placeholder="额外关联到其它章（章级，可多选）"
+        :options="chapterLinkOptions"
+      />
+    </a-form-item>
+
     <a-form-item label="名称">
       <a-input v-model:value="model.name" placeholder="要素在拓扑上的显示名" />
     </a-form-item>
@@ -39,12 +65,23 @@
  >
         <a-select-option value="kv">键值对</a-select-option>
         <a-select-option value="fixed">固定值</a-select-option>
+        <a-select-option value="table">表格</a-select-option>
         <a-select-option value="file">文件</a-select-option>
         <a-select-option value="file_slot">引用槽位</a-select-option>
         <a-select-option value="llm_generate">LLM 生成</a-select-option>
         <a-select-option value="image">图片</a-select-option>
         <a-select-option v-if="showNodeRef" value="node_ref">引用结果</a-select-option>
       </a-select>
+    </a-form-item>
+
+    <a-form-item v-if="volatileEligible" label="变动要素">
+      <a-checkbox v-model:checked="model.volatile">
+        每次写作前需要确认已更新
+      </a-checkbox>
+      <p class="field-hint">
+        勾选后写作前会检查这份固定数据自上次写作后是否改过：没改就拦下，要求确认沿用或先去修改，
+        避免旧日期/编号被再次写进正文。
+      </p>
     </a-form-item>
 
     <a-form-item v-if="model.kind === 'kv'" label="键值对列表" class="kv-form-item">
@@ -81,13 +118,6 @@
     </a-form-item>
 
     <template v-else-if="isFileKind">
-      <a-form-item label="检索语句（可选）">
-        <a-textarea
-          v-model:value="model.query"
-          :auto-size="{ minRows: 2, maxRows: 6 }"
-          placeholder="写作时在已解析文件中检索；留空则取文首摘要"
-        />
-      </a-form-item>
       <a-form-item label="对应文件" class="kv-form-item">
         <p class="field-hint warn">
           文件类型必须上传对应文件（可多份）。上传后不会自动解析；请点击「解析」，解析完成后才能读取相关内容。
@@ -115,6 +145,30 @@
                 删除
               </a-button>
             </div>
+            <div v-if="parseJobs[row.file_id]" class="parse-job">
+              <div class="parse-job-head">
+                <span class="parse-job-stage">{{ parseJobs[row.file_id].stage }} · {{ parseJobs[row.file_id].percent }}%</span>
+                <span class="parse-job-detail">{{ parseJobs[row.file_id].detail }}</span>
+              </div>
+              <div class="parse-job-steps">
+                <span
+                  v-for="(step, si) in PARSE_STAGES"
+                  :key="step"
+                  class="parse-job-step"
+                  :class="{
+                    active: parseJobs[row.file_id].stage === step,
+                    done: PARSE_STAGES.indexOf(parseJobs[row.file_id].stage) > si,
+                  }"
+                >{{ step }}</span>
+              </div>
+              <div class="parse-job-track">
+                <div
+                  class="parse-job-fill"
+                  :class="{ moving: parseJobs[row.file_id].indeterminate }"
+                  :style="{ width: (parseJobs[row.file_id].indeterminate ? 100 : parseJobs[row.file_id].percent) + '%' }"
+                ></div>
+              </div>
+            </div>
           </article>
         </div>
         <label class="file-upload-btn" :class="{ disabled: busy }">
@@ -133,7 +187,7 @@
 
     <a-form-item v-if="model.kind === 'file_slot'" label="引用槽位" class="kv-form-item">
       <p class="field-hint">
-        从资料包已规划的槽位中下拉选择，再填写检索词（写作时在该槽文件中检索取摘录）。槽位文件请在文档窗资料包区上传/解析。
+        选槽位后按本章查找项定位取段，命中后取该段后续完整内容；没有查找项时读全文。槽位文件请在资料包区上传/解析。
       </p>
       <p v-if="!packSlotOptions.length" class="field-hint warn">
         当前没有可选槽位：请先在文档窗绑定资料包并添加槽位。
@@ -169,15 +223,6 @@
                   :value="opt.no"
                   :disabled="opt.disabled">{{ opt.label }}</a-select-option>
               </a-select>
-            </div>
-            <div class="kv-field kv-field-value">
-              <label class="kv-field-label">检索词</label>
-              <a-textarea
-                :value="row.query"
-                :auto-size="{ minRows: 2, maxRows: 6 }"
-                placeholder="写作时在该槽文件中检索"
-                @update:value="(v) => onSlotQueryInput(index, v)"
-              />
             </div>
           </div>
         </article>
@@ -233,9 +278,9 @@
             生成并保存
           </a-button>
           <img
-            v-if="imagePreviewUrl"
+            v-if="previewObjectUrl"
             class="image-el-preview"
-            :src="imagePreviewUrl"
+            :src="previewObjectUrl"
             alt="要素图片预览"
           />
         </div>
@@ -245,40 +290,100 @@
     </template>
 
     <a-form-item v-else-if="model.kind === 'fixed'" label="固定值">
-      <a-textarea v-model:value="model.value" :auto-size="{ minRows: 2, maxRows: 12 }" />
+      <p class="field-hint">支持加粗、列表等格式；可直接粘贴 Word / 富文本。</p>
+      <ChapterHtmlEditor
+        class="fixed-value-editor"
+        :model-value="model.value || ''"
+        :min-height="140"
+        :max-height="420"
+        placeholder="输入固定正文…"
+        @update:model-value="(v) => (model.value = v)"
+      />
     </a-form-item>
-    <a-form-item v-else-if="model.kind === 'node_ref' && showNodeRef" label="引用要素结果">
-      <p class="field-hint">使用所选要素的写作结果（result）；若尚未产出，则按该要素类型解析内容。</p>
-      <div
-        v-for="(pick, pi) in model.ref_element_picks || []"
-        :key="`rp-${pi}-${pick.query}`"
-        class="folder-pick-block"
-      >
-        <p class="pick-title">要素「{{ pick.query }}」有多项匹配，请选择：</p>
-        <a-radio-group v-model:value="pick.selected_id" class="pick-radio" @change="() => onRefPickSelected(pick)">
-          <a-radio v-for="c in pick.candidates" :key="c.id" :value="c.id">
-            {{ c.label || c.name || c.id }}
-          </a-radio>
-        </a-radio-group>
+    <a-form-item v-else-if="model.kind === 'table'" label="表格内容">
+      <p class="field-hint">
+        直接粘贴 Word/Excel 的表格（保留原格式）。写作时只填「答案列」，表头、列宽、合并单元格原样保留。
+      </p>
+      <ChapterHtmlEditor
+        class="fixed-value-editor"
+        :model-value="model.value || ''"
+        :min-height="160"
+        :max-height="460"
+        placeholder="粘贴表格…"
+        @update:model-value="(v) => (model.value = v)"
+      />
+    </a-form-item>
+    <a-form-item v-else-if="model.kind === 'node_ref' && showNodeRef" label="引用章节正文">
+      <p class="field-hint">
+        勾选章节后，写作时按目录顺序拼接这些章节的**写作正文**（带层级编号）。
+        未写作或正文为空的章节只保留标题、内容留空。内容过长仍按本章写作预算摘录。
+      </p>
+      <div v-if="model.ref_element_picks?.length" class="folder-pick-block">
+        <div v-for="(pick, pi) in model.ref_element_picks" :key="`rp-${pi}-${pick.query}`">
+          <p class="pick-title">要素「{{ pick.query }}」有多项匹配，请选择：</p>
+          <a-radio-group v-model:value="pick.selected_id" class="pick-radio" @change="() => onRefPickSelected(pick)">
+            <a-radio v-for="c in pick.candidates" :key="c.id" :value="c.id">
+              {{ c.label || c.name || c.id }}
+            </a-radio>
+          </a-radio-group>
+        </div>
       </div>
-      <a-select
- v-model:value="model.ref_key"
- allow-clear
- style="width: 100%"
- placeholder="选择本任务要素" popup-class-name="rw-element-config-popper"
- show-search>
-        <a-select-option v-for="item in refTargetOptions" :key="item.value" :value="item.value">{{ item.label }}</a-select-option>
-      </a-select>
+      <a-tree-select
+        :value="refChapterSelectValue"
+        :tree-data="effectiveRefChapterTree"
+        :field-names="{ label: 'label', value: 'key', children: 'children' }"
+        :loading="refChapterLoading"
+        multiple
+        tree-checkable
+        label-in-value
+        :show-checked-strategy="SHOW_ALL"
+        tree-default-expand-all
+        allow-clear
+        show-search
+        tree-node-filter-prop="label"
+        :filter-tree-node="filterRefChapterNode"
+        :max-tag-count="6"
+        popup-class-name="rw-element-config-popper"
+        :dropdown-style="{ maxHeight: '360px', overflow: 'auto', zIndex: 5700 }"
+        placeholder="选择要引用正文的章节（可多选）"
+        style="width: 100%"
+        @change="onRefChaptersChange"
+      />
+      <p class="field-hint">
+        <template v-if="effectiveRefChapterTree.length">
+          已选 <strong>{{ (model.ref_chapter_keys || []).length }}</strong> 章，写作时按目录顺序拼接其正文
+        </template>
+        <template v-else-if="refChapterLoading">正在加载章节目录…</template>
+        <template v-else-if="refChapterError">{{ refChapterError }}</template>
+        <template v-else>当前任务还没有目录（taskId={{ taskId || "空" }}）</template>
+      </p>
+    </a-form-item>
+
+    <a-form-item v-if="showWritePackLimit" label="写作送模字数上限" class="write-pack-field">
+      <a-input-number
+        v-model:value="model.write_pack_max_chars"
+        :min="-1"
+        :max="200000"
+        :step="1000"
+        style="width: 100%"
+        placeholder="0"
+      />
+      <p class="field-hint">
+        控制本要素写入写作材料时的字数上限（不是检索词、不是键值长度）。
+        0=默认（单要素约 {{ defaultWritePackEach }} 字，全章约 {{ defaultWritePackTotal }} 字）；
+        填如 80000 可送长清单； -1=用尽本章剩余预算（超长仍可能按要点摘录）。
+      </p>
     </a-form-item>
   </div>
 </template>
 
 <script setup>
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch, watchEffect } from "vue";
 import { ElMessage } from "../ui.js";
 
-import { authHeaders, request } from "../api";
-import { kvPairsFromElement } from "../elementUi";
+import { authHeaders, docOutlineUrl, readStream, request } from "../api";
+import { formatElementLinkSite, kvPairsFromElement } from "../elementUi";
+import ChapterHtmlEditor from "./ChapterHtmlEditor.vue";
 
 const model = defineModel({ type: Object, required: true });
 
@@ -288,14 +393,193 @@ const props = defineProps({
   showLibraryMeta: { type: Boolean, default: false },
   showNodeRef: { type: Boolean, default: true },
   refTargetOptions: { type: Array, default: () => [] },
+  /** 章节树（引用章节正文用）：[{ key, label, children }] */
+  refChapterTree: { type: Array, default: () => [] },
   /** 资料包槽位选项：[{ no, name }]，要素引用槽位从此下拉 */
   packSlotOptions: { type: Array, default: () => [] },
   taskId: { type: String, default: "" },
+  /** 蓝本 bp* 时附带写作副本 w*，避免目录取空 */
+  writingTaskId: { type: String, default: "" },
   elementId: { type: String, default: "" },
+  /** 文档窗要素编辑为 true；待收录弹窗不展示章节关联 */
+  showDocumentLinks: { type: Boolean, default: false },
+  /** 当前任务内引用位置 */
+  linkSites: { type: Array, default: () => [] },
+  /** 可追加章级关联的章节下拉 */
+  chapterLinkOptions: { type: Array, default: () => [] },
 });
+
+const extraChapterKeys = defineModel("extraChapterKeys", { type: Array, default: () => [] });
 
 const imageUploading = ref(false);
 const imageGenerating = ref(false);
+
+// 章节树：父组件传入优先；未传时按 taskId 自取，避免「引用结果」里选不到章节
+const fetchedChapterTree = ref([]);
+const refChapterLoading = ref(false);
+const refChapterError = ref("");
+let chapterTreeRequestId = 0;
+
+function chapterRowKey(row) {
+  // writing-point-items 用 chapter_key；doc-outline / 大纲节点用 key
+  return String(row?.key || row?.chapter_key || "").trim();
+}
+
+watch(
+  () => [
+    String(props.taskId || "").trim(),
+    String(props.writingTaskId || "").trim(),
+    (props.refChapterTree || []).length,
+    props.showNodeRef,
+  ],
+  async ([tid, wid, passedLen, nodeRefOn]) => {
+    if (!nodeRefOn) return;
+    if (passedLen) {
+      refChapterError.value = "";
+      return;
+    }
+    if (!tid) {
+      fetchedChapterTree.value = [];
+      refChapterError.value = "";
+      return;
+    }
+    const rid = ++chapterTreeRequestId;
+    refChapterLoading.value = true;
+    refChapterError.value = "";
+    try {
+      const qs = new URLSearchParams();
+      if (wid && !/^w/i.test(tid)) qs.set("writing_task_id", wid);
+      const q = qs.toString();
+      const pointUrl = `/api/writing/tasks/${encodeURIComponent(tid)}/writing-point-items${
+        q ? `?${q}` : ""
+      }`;
+      let rows = [];
+      try {
+        const data = await request(pointUrl);
+        rows = Array.isArray(data?.chapters) ? data.chapters : [];
+      } catch (err) {
+        // 要点接口失败时退回目录
+        const outlineUrl = docOutlineUrl(tid, { fresh: true, writingTaskId: wid });
+        if (!outlineUrl) throw err;
+        const data = await request(outlineUrl);
+        rows = Array.isArray(data?.chapters) ? data.chapters : [];
+      }
+      if (rid !== chapterTreeRequestId) return;
+      const tree = buildChapterTree(rows);
+      fetchedChapterTree.value = tree;
+      if (!tree.length) {
+        refChapterError.value = rows.length
+          ? "目录数据缺少章节 key，无法构建树"
+          : "当前任务还没有目录";
+      }
+    } catch (err) {
+      if (rid !== chapterTreeRequestId) return;
+      fetchedChapterTree.value = [];
+      refChapterError.value = `加载目录失败：${err?.message || err}`;
+    } finally {
+      if (rid === chapterTreeRequestId) refChapterLoading.value = false;
+    }
+  },
+  { immediate: true }
+);
+
+/** 扁平章列表 → 树 [{key,label,children}]，容忍缺 parent 的孤儿 */
+function buildChapterTree(rows) {
+  const byKey = new Map();
+  for (const row of rows || []) {
+    const key = chapterRowKey(row);
+    if (!key) continue;
+    const seq = String(row?.sequence || "").trim();
+    const title = String(row?.title || "").trim() || key;
+    byKey.set(key, { key, label: seq ? `${seq} ${title}` : title, children: [] });
+  }
+  const roots = [];
+  for (const row of rows || []) {
+    const key = chapterRowKey(row);
+    if (!key) continue;
+    const node = byKey.get(key);
+    const parent = String(row?.parent || "").trim();
+    if (parent && byKey.has(parent) && parent !== key) {
+      byKey.get(parent).children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  return roots;
+}
+
+const effectiveRefChapterTree = computed(() =>
+  props.refChapterTree?.length ? props.refChapterTree : fetchedChapterTree.value
+);
+
+/** 树形下拉：父子联动勾选；值含父章本身（父章有正文时一起拼接） */
+const SHOW_ALL = "SHOW_ALL";
+
+function filterRefChapterNode(inputValue, node) {
+  const q = String(inputValue || "").trim().toLowerCase();
+  if (!q) return true;
+  return String(node?.label || node?.title || "").toLowerCase().includes(q);
+}
+
+/** 目录树 key → 章节名称（tag 显示章节名而不是原始 key） */
+const refChapterLabelIndex = computed(() => {
+  const index = new Map();
+  const walk = (node) => {
+    const key = String(node?.key || "").trim();
+    if (key) index.set(key, String(node?.label || key));
+    for (const child of node?.children || []) walk(child);
+  };
+  for (const node of effectiveRefChapterTree.value || []) walk(node);
+  return index;
+});
+
+/** 输入框回显：{value,label}，label 为章节名称 */
+const refChapterSelectValue = computed(() => {
+  const labels = refChapterLabelIndex.value;
+  return (model.value.ref_chapter_keys || [])
+    .map((k) => String(k || "").trim())
+    .filter(Boolean)
+    .map((key) => ({ value: key, label: labels.get(key) || key }));
+});
+
+/** 选中值统一抽成章节 key（兼容 label-in-value 对象形态） */
+function normalizeRefChapterKeys(value) {
+  const keys = Array.isArray(value) ? value : value == null ? [] : [value];
+  return keys
+    .map((k) => {
+      if (k && typeof k === "object") {
+        return String(k.value ?? k.key ?? "").trim();
+      }
+      return String(k || "").trim();
+    })
+    .filter(Boolean);
+}
+
+/** 树形下拉变更：保存被勾章节 key（含父章，后端按大纲顺序拼接） */
+function onRefChaptersChange(value) {
+  const keys = normalizeRefChapterKeys(value);
+  model.value.ref_chapter_keys = keys.filter((k, i) => keys.indexOf(k) === i);
+}
+
+const defaultWritePackEach = 16000;
+const defaultWritePackTotal = 48000;
+
+const showWritePackLimit = computed(() => {
+  const kind = String(model.value?.kind || "").trim();
+  return Boolean(kind) && !["kv", "fixed", "image"].includes(kind);
+});
+
+/** 变动要素只对人工填写的固定数据有意义：固定值 / 键值对 */
+const volatileEligible = computed(() => {
+  const kind = String(model.value?.kind || "").trim();
+  return kind === "fixed" || kind === "kv";
+});
+
+watchEffect(() => {
+  const m = model.value;
+  if (!m || m.write_pack_max_chars != null) return;
+  m.write_pack_max_chars = 0;
+});
 
 const canPersistImage = computed(() => {
   const tid = String(props.taskId || "").trim();
@@ -310,6 +594,42 @@ const imagePreviewUrl = computed(() => {
   const bust = encodeURIComponent(String(model.value.image_path));
   return `/api/writing/tasks/${encodeURIComponent(tid)}/element-images/${encodeURIComponent(eid)}?v=${bust}`;
 });
+
+// <img src> 不会带 X-User-Id，非 default 用户请求会被当成 default → 404。
+// 必须用带用户头的 fetch 取 blob，再交给 <img>。
+const previewObjectUrl = ref("");
+let previewBlobUrl = "";
+let previewSeq = 0;
+
+function clearPreview() {
+  previewSeq += 1;
+  if (previewBlobUrl) URL.revokeObjectURL(previewBlobUrl);
+  previewBlobUrl = "";
+  previewObjectUrl.value = "";
+}
+
+async function loadImagePreview() {
+  const url = imagePreviewUrl.value;
+  clearPreview();
+  if (!url) return;
+  const seq = previewSeq;
+  try {
+    const res = await fetch(url, { headers: authHeaders() });
+    if (!res.ok || seq !== previewSeq) return;
+    previewBlobUrl = URL.createObjectURL(await res.blob());
+    if (seq !== previewSeq) {
+      URL.revokeObjectURL(previewBlobUrl);
+      previewBlobUrl = "";
+      return;
+    }
+    previewObjectUrl.value = previewBlobUrl;
+  } catch {
+    // 取不到就不渲染预览，保持上传按钮可用
+  }
+}
+
+watch(imagePreviewUrl, loadImagePreview, { immediate: true });
+onBeforeUnmount(clearPreview);
 
 async function onUploadImage(event) {
   const file = event?.target?.files?.[0];
@@ -365,6 +685,9 @@ async function onGenerateImage() {
 
 const uploading = ref(false);
 const parsingId = ref("");
+/** 解析进度（file_id → {stage, percent, detail, indeterminate}）：解析 → 清洗 → 入池 */
+const PARSE_STAGES = ["解析", "清洗", "入池"];
+const parseJobs = ref({});
 const busy = computed(() => uploading.value || Boolean(parsingId.value));
 const isFileKind = computed(() => {
   const kind = String(model.value?.kind || "").trim();
@@ -474,12 +797,11 @@ function ensureKvPairs() {
 function ensureFileSlots() {
   if (!model.value || model.value.kind !== "file_slot") return;
   if (!Array.isArray(model.value.file_slots) || !model.value.file_slots.length) {
-    model.value.file_slots = [{ no: 0, name: "", query: "" }];
+    model.value.file_slots = [{ no: 0, name: "" }];
   } else {
     model.value.file_slots = model.value.file_slots.map((row) => ({
       no: Number(row?.no) > 0 ? Number(row.no) : 0,
       name: String(row?.name || ""),
-      query: String(row?.query || ""),
     }));
   }
 }
@@ -491,6 +813,9 @@ function onKindChange(kind) {
   if (kind === "rag_search") {
     model.value.kind = "file";
   }
+  if (kind !== "fixed" && kind !== "kv") {
+    model.value.volatile = false;
+  }
   if (kind === "kv") ensureKvPairs();
   if (kind === "file" || kind === "rag_search") {
     if (!Array.isArray(model.value.files)) model.value.files = [];
@@ -501,8 +826,10 @@ function onKindChange(kind) {
     if (model.value.image_path == null) model.value.image_path = "";
   }
   if (kind === "node_ref") {
-    model.value.ref_kind = "element";
-    model.value.ref_field = "result";
+    // 引用章节写作正文：多选，按目录顺序拼接
+    model.value.ref_kind = "chapter";
+    model.value.ref_field = "draft";
+    if (!Array.isArray(model.value.ref_chapter_keys)) model.value.ref_chapter_keys = [];
   }
 }
 
@@ -518,14 +845,14 @@ function removeKvRow(index) {
 function addFileSlot() {
   ensureFileSlots();
   if (!canAddSlotRef.value) return;
-  model.value.file_slots.push({ no: 0, name: "", query: "" });
+  model.value.file_slots.push({ no: 0, name: "" });
 }
 
 function removeFileSlotAt(index) {
   ensureFileSlots();
   model.value.file_slots.splice(index, 1);
   if (!model.value.file_slots.length) {
-    model.value.file_slots = [{ no: 0, name: "", query: "" }];
+    model.value.file_slots = [{ no: 0, name: "" }];
   }
 }
 
@@ -542,13 +869,6 @@ function onPickPackSlot(index, val) {
   const opt = packSlotOptions.value.find((o) => o.no === no);
   row.no = no;
   row.name = String(opt?.name || row.name || "").trim();
-}
-
-function onSlotQueryInput(index, value) {
-  ensureFileSlots();
-  const row = model.value.file_slots?.[index];
-  if (!row) return;
-  row.query = String(value ?? "");
 }
 
 async function onUploadFiles(event) {
@@ -580,14 +900,41 @@ async function parseOne(row) {
   const fid = String(row?.file_id || "").trim();
   if (!fid || !model.value) return;
   parsingId.value = fid;
+  parseJobs.value = {
+    ...parseJobs.value,
+    [fid]: { stage: "解析", percent: 0, detail: "准备解析", indeterminate: false },
+  };
+  let failure = "";
   try {
-    const updated = await request(`/api/writing/element-files/${encodeURIComponent(fid)}/parse`, {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
+    // 异步流式解析：解析（抽全文）→ 清洗（规整写缓存）→ 入池（切分 + 语义标记）
+    // 已解析过的文件是「重新解析」：必须带 force，否则后端命中缓存直接返回，缓存与池都不会更新
+    const again = String(row?.parse_status || "") === "parsed";
+    const response = await fetch(
+      `/api/writing/element-files/${encodeURIComponent(fid)}/parse/stream${again ? "?force=true" : ""}`,
+      { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }) }
+    );
+    let parsed = null;
+    await readStream(response, (event) => {
+      if (event?.type === "progress") {
+        parseJobs.value = {
+          ...parseJobs.value,
+          [fid]: {
+            stage: String(event.stage || ""),
+            percent: Math.max(0, Math.min(100, Number(event.percent) || 0)),
+            detail: String(event.detail || ""),
+            indeterminate: !!event.indeterminate,
+          },
+        };
+      } else if (event?.type === "done") {
+        parsed = event.file || null;
+      } else if (event?.type === "error") {
+        failure = String(event.detail || "解析失败");
+      }
     });
+    if (failure) throw new Error(failure);
     const idx = (model.value.files || []).findIndex((f) => String(f.file_id) === fid);
-    if (idx >= 0) model.value.files[idx] = updated;
-    ElMessage.success(`「${updated.file_name || fid}」已解析`);
+    if (idx >= 0 && parsed) model.value.files[idx] = parsed;
+    ElMessage.success(`「${parsed?.file_name || fid}」已解析`);
   } catch (error) {
     ElMessage.error(error?.message || "解析失败");
     const idx = (model.value.files || []).findIndex((f) => String(f.file_id) === fid);
@@ -600,6 +947,11 @@ async function parseOne(row) {
     }
   } finally {
     parsingId.value = "";
+    window.setTimeout(() => {
+      const next = { ...parseJobs.value };
+      delete next[fid];
+      parseJobs.value = next;
+    }, 1500);
   }
 }
 
@@ -626,6 +978,15 @@ function onRefPickSelected(pick) {
 </script>
 
 <style scoped>
+.link-sites {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.muted-tip {
+  color: var(--ay-muted, #888);
+}
 .field-hint {
   margin: 0 0 8px;
   font-size: 12px;
@@ -724,6 +1085,12 @@ function onRefPickSelected(pick) {
   background: #f5f7fa;
   border: 1px solid var(--ay-line);
 }
+.ref-chapter-tree {
+  border: 1px solid var(--ay-line, #e2e8f0);
+  border-radius: 8px;
+  padding: 4px 6px 2px;
+  background: #fff;
+}
 .pick-title {
   margin: 0 0 8px;
   font-size: 13px;
@@ -766,6 +1133,70 @@ function onRefPickSelected(pick) {
 .parse-status.error {
   color: #dc2626;
 }
+.parse-job {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ay-line);
+}
+.parse-job-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.parse-job-stage {
+  color: #2563eb;
+  font-weight: 600;
+}
+.parse-job-detail {
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.parse-job-steps {
+  display: flex;
+  gap: 6px;
+}
+.parse-job-step {
+  font-size: 11px;
+  color: #94a3b8;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #eef1f5;
+}
+.parse-job-step.active {
+  color: #fff;
+  background: #2563eb;
+}
+.parse-job-step.done {
+  color: #16a34a;
+  background: #dcfce7;
+}
+.parse-job-track {
+  height: 4px;
+  border-radius: 999px;
+  background: #eef1f5;
+  overflow: hidden;
+}
+.parse-job-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #2563eb;
+  transition: width 0.3s ease;
+}
+.parse-job-fill.moving {
+  background: linear-gradient(90deg, #93c5fd, #2563eb, #93c5fd);
+  background-size: 200% 100%;
+  animation: parse-job-move 1.2s linear infinite;
+}
+@keyframes parse-job-move {
+  from { background-position: 0 0; }
+  to { background-position: -200% 0; }
+}
 .file-attach-actions {
   display: flex;
   gap: 4px;
@@ -801,12 +1232,26 @@ function onRefPickSelected(pick) {
   border: 1px solid var(--ay-line);
   object-fit: contain;
 }
+.fixed-value-editor {
+  width: 100%;
+  border: 1px solid var(--ay-line, #e2e8f0);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+}
+.fixed-value-editor :deep(.fmt-bar) {
+  border-bottom: 1px solid var(--ay-line, #e2e8f0);
+  background: #fafbfc;
+}
+.fixed-value-editor :deep(.rich-editor) {
+  padding: 10px 12px;
+}
 </style>
 
-<!-- 下拉挂到 body，须高于「配置新要素」弹窗(5200)，否则类型选项被挡住点不到 -->
+<!-- 下拉挂到 body，须高于「配置新要素」弹窗(5200)等浮层，否则选项被挡住点不到 -->
 <style>
 .rw-element-config-popper.ant-select-dropdown,
 .rw-element-config-popper {
-  z-index: 5600 !important;
+  z-index: 5700 !important;
 }
 </style>
